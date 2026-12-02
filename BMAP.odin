@@ -1,51 +1,22 @@
 // Engine/src/Modules/BF_MapDB/BMAP.odin
 //
-// .bmap on-disk format (versioned) + serializer / deserializer.
+// .bmap serializer / deserializer.
 //
-// Per prompt_plan items 53-62:
-//   - .bmap serializes the persistent map / world representation
-//     rather than the runtime renderer or GPU state.
-//   - Serialize map metadata, map / chunk definitions, chunk flags /
-//     state required for persistence, entity records, entity /
-//     component data, asset references, relationships, and other
-//     persistent map data.
-//   - Serialize the relevant map database(s) and their ECS component
-//     data into .bmap.
-//   - Preserve ODE entity relationships such as hierarchy / ChildOf
-//     when serializing maps.
-//   - Do not serialize transient runtime state (GPU resource IDs,
-//     renderer allocations, scheduler state, worker state, command
-//     buffers, ...).
-//   - Use stable asset references / IDs in .bmap, not absolute
-//     filesystem paths.
-//   - Make .bmap versioned so the format can evolve.
-//   - Support loading a .bmap into the persistent / map representation
-//     and then instantiating / loading its data into runtime ECS
-//     databases.
-//   - Support saving runtime-authoring changes back into .bmap.
+// All integer fields are little-endian. File layout:
 //
-// File layout (all little-endian):
+//   BMAP_Header (16 bytes)   magic + version + flags + section_count
+//   section table            N * BMAP_Section_Header (12 bytes each)
+//   section payloads         in declaration order
+//   CRC32 trailer            optional, present iff BMAP_FLAG_HAS_CHECKSUM
 //
-//   +------------------------------+
-//   | BMAP_Header (16 bytes)      |  magic + version + flags + section_count
-//   +------------------------------+
-//   | Section table               |  N * BMAP_Section_Header (12 bytes each)
-//   | (id, length, flags)         |
-//   +------------------------------+
-//   | Section payloads...         |
-//   +------------------------------+
-//
-// Section IDs:
-//   1 STRINGS   - shared string table (UTF-8, dedup'd by index)
-//   2 METADATA  - one Map_Metadata
-//   3 ASSETS    - array of Map_Asset_Entry (referenced by STRING index)
-//   4 CHUNKS    - array of Map_Chunk
-//   5 ENTITIES  - array of Map_Entity (referenced by STRING index)
-//   6 HIERARCHY - dense (parent_index, first_child, next_sibling) per entity
+// Readers skip unknown section ids, tolerate minor / patch version drift and
+// reject only a major mismatch. METADATA is required; HIERARCHY is required
+// when ENTITIES is present.
 
 package BF_MapDB
 
 import "core:fmt"
+import "core:hash"
 import "core:log"
 import "core:os"
 import "core:strings"
@@ -53,10 +24,6 @@ import "base:runtime"
 import mth "../../Core/BF_Math"
 import Core "../../Core"
 import ECS "../BF_ECS"
-
-// ============================================================================
-// Errors
-// ============================================================================
 
 BMAP_Error :: enum {
 	None,
@@ -68,6 +35,8 @@ BMAP_Error :: enum {
 	Truncated,
 	Bad_String_Table,
 	Allocation_Failed,
+	Bad_Checksum,
+	Missing_Required_Section,
 }
 
 BMAP_Result :: struct {
@@ -75,9 +44,10 @@ BMAP_Result :: struct {
 	message: string,
 }
 
-// ============================================================================
-// Encode (little-endian)
-// ============================================================================
+@(private)
+bmap_err :: #force_inline proc(e: BMAP_Error, msg: string) -> BMAP_Result {
+	return BMAP_Result{error = e, message = msg}
+}
 
 @(private)
 w_u8  :: proc(buf: ^[dynamic]u8, v: u8)  { append(buf, v) }
@@ -105,32 +75,42 @@ w_u64 :: proc(buf: ^[dynamic]u8, v: u64) {
 	append(buf, u8((v >> 56) & 0xFF))
 }
 @(private)
-w_i32 :: proc(buf: ^[dynamic]u8, v: i32) { w_u32(buf, transmute(u32)v) }
+w_i32 :: proc(buf: ^[dynamic]u8, v: i32) { w_u32(buf, cast(u32)v) }
 @(private)
-w_i64 :: proc(buf: ^[dynamic]u8, v: i64) { w_u64(buf, transmute(u64)v) }
+w_i64 :: proc(buf: ^[dynamic]u8, v: i64) { w_u64(buf, cast(u64)v) }
 @(private)
 w_f32 :: proc(buf: ^[dynamic]u8, v: f32) {
-	u := transmute(u32)mem_safe_load_u32(v)
-	w_u32(buf, u)
+	w_u32(buf, transmute(u32)v)
 }
 
-// Use a small helper because raw transmute isn't always const-foldable.
 @(private)
-mem_safe_load_u32 :: proc(v: f32) -> u32 {
-	return transmute(u32)v
+w_vec3 :: proc(buf: ^[dynamic]u8, v: mth.Vec3) {
+	w_f32(buf, v.x)
+	w_f32(buf, v.y)
+	w_f32(buf, v.z)
 }
 
-// Read the underlying byte of a bit_set (which fits in 1-4 bytes for
-// our schema). Used for serialization; the caller picks the width.
+@(private)
+w_aabb :: proc(buf: ^[dynamic]u8, b: mth.AABB) {
+	w_vec3(buf, b.min)
+	w_vec3(buf, b.max)
+}
+
+@(private)
+w_quat_xyzw :: proc(buf: ^[dynamic]u8, q: quaternion128) {
+	w_f32(buf, q.x)
+	w_f32(buf, q.y)
+	w_f32(buf, q.z)
+	w_f32(buf, q.w)
+}
+
+// Read the underlying byte of a bit_set (1-4 bytes for our schema); the
+// caller picks the width.
 @(private)
 bitset_u8 :: proc(b: $T) -> u8 {
 	v := b
 	return (cast(^u8)&v)^
 }
-
-// ============================================================================
-// Decode (little-endian)
-// ============================================================================
 
 @(private)
 r_u8  :: proc(r: ^Reader, v: ^u8)  -> bool {
@@ -174,9 +154,9 @@ r_u64 :: proc(r: ^Reader, v: ^u64) -> bool {
 	return true
 }
 @(private)
-r_i32 :: proc(r: ^Reader, v: ^i32) -> bool { u: u32; if !r_u32(r, &u) do return false; v^ = transmute(i32)u; return true }
+r_i32 :: proc(r: ^Reader, v: ^i32) -> bool { u: u32; if !r_u32(r, &u) do return false; v^ = cast(i32)u; return true }
 @(private)
-r_i64 :: proc(r: ^Reader, v: ^i64) -> bool { u: u64; if !r_u64(r, &u) do return false; v^ = transmute(i64)u; return true }
+r_i64 :: proc(r: ^Reader, v: ^i64) -> bool { u: u64; if !r_u64(r, &u) do return false; v^ = cast(i64)u; return true }
 @(private)
 r_f32 :: proc(r: ^Reader, v: ^f32) -> bool { u: u32; if !r_u32(r, &u) do return false; v^ = transmute(f32)u; return true }
 @(private)
@@ -189,26 +169,30 @@ r_str :: proc(r: ^Reader, allocator := context.allocator) -> (string, bool) {
 	return s, true
 }
 
-// ============================================================================
-// Reader / Writer helpers
-// ============================================================================
+@(private)
+r_vec3 :: proc(r: ^Reader, v: ^mth.Vec3) -> bool {
+	return r_f32(r, &v.x) && r_f32(r, &v.y) && r_f32(r, &v.z)
+}
+
+@(private)
+r_quat_xyzw :: proc(r: ^Reader, q: ^quaternion128) -> bool {
+	return r_f32(r, &q.x) && r_f32(r, &q.y) && r_f32(r, &q.z) && r_f32(r, &q.w)
+}
+
+@(private)
+r_aabb :: proc(r: ^Reader, b: ^mth.AABB) -> bool {
+	return r_vec3(r, &b.min) && r_vec3(r, &b.max)
+}
 
 Reader :: struct {
 	data: []u8,
 	pos:  int,
 }
 
-// ============================================================================
-// Serialize
-// ============================================================================
-
 // Serializes `doc` to `path` (a .bmap file).
 bmap_save_to_file :: proc(doc: ^Map_DB_Document, path: string) -> BMAP_Result {
-	result: BMAP_Result
 	if doc == nil || len(path) == 0 {
-		result.error   = .IO_Error
-		result.message = "nil doc or empty path"
-		return result
+		return bmap_err(.IO_Error, "nil doc or empty path")
 	}
 
 	buf, buf_err := bmap_save_to_bytes(doc)
@@ -216,21 +200,15 @@ bmap_save_to_file :: proc(doc: ^Map_DB_Document, path: string) -> BMAP_Result {
 	defer delete(buf)
 
 	if err := os.write_entire_file(path, buf); err != nil {
-		result.error   = .IO_Error
-		result.message = fmt.tprintf("write_entire_file %q: %v", path, err)
-		return result
+		return bmap_err(.IO_Error, fmt.tprintf("write_entire_file %q: %v", path, err))
 	}
-	return result
+	return {}
 }
 
-// Serializes `doc` into a freshly-allocated []byte buffer. Caller owns
-// the buffer and must `delete` it.
+// Serializes `doc` into a freshly-allocated buffer owned by the caller.
 bmap_save_to_bytes :: proc(doc: ^Map_DB_Document, allocator := context.allocator) -> ([]byte, BMAP_Result) {
-	result: BMAP_Result
 	if doc == nil {
-		result.error   = .IO_Error
-		result.message = "nil doc"
-		return nil, result
+		return nil, bmap_err(.IO_Error, "nil doc")
 	}
 
 	context.allocator = allocator
@@ -249,6 +227,7 @@ bmap_save_to_bytes :: proc(doc: ^Map_DB_Document, allocator := context.allocator
 	chunks_buf:   [dynamic]u8
 	entities_buf: [dynamic]u8
 	hier_buf:     [dynamic]u8
+	world_buf:    [dynamic]u8
 	defer {
 		delete(meta_buf)
 		delete(strings_buf)
@@ -256,14 +235,16 @@ bmap_save_to_bytes :: proc(doc: ^Map_DB_Document, allocator := context.allocator
 		delete(chunks_buf)
 		delete(entities_buf)
 		delete(hier_buf)
+		delete(world_buf)
 	}
 
-	bmap_encode_metadata(doc, &strtab, &strtab_index, &meta_buf)
+	bmap_encode_metadata(doc, &strtab_index, &meta_buf)
 	bmap_encode_strings(strtab[:], &strings_buf)
 	bmap_encode_assets(doc, &strtab_index, &assets_buf)
 	bmap_encode_chunks(doc, &strtab_index, &chunks_buf)
 	bmap_encode_entities(doc, &strtab_index, &entities_buf)
 	bmap_encode_hierarchy(doc, &hier_buf)
+	bmap_encode_entity_world(doc, &world_buf)
 
 	payloads := [][]u8 {
 		meta_buf[:],
@@ -272,6 +253,7 @@ bmap_save_to_bytes :: proc(doc: ^Map_DB_Document, allocator := context.allocator
 		chunks_buf[:],
 		entities_buf[:],
 		hier_buf[:],
+		world_buf[:],
 	}
 	section_ids := []u32 {
 		BMAP_SECTION_METADATA,
@@ -280,28 +262,32 @@ bmap_save_to_bytes :: proc(doc: ^Map_DB_Document, allocator := context.allocator
 		BMAP_SECTION_CHUNKS,
 		BMAP_SECTION_ENTITIES,
 		BMAP_SECTION_HIERARCHY,
+		BMAP_SECTION_ENTITY_WORLD,
 	}
 
 	section_table_size := i64(len(payloads)) * size_of(BMAP_Section_Header)
 	payload_size: i64
 	for p in payloads do payload_size += i64(len(p))
-	total_size := i64(size_of(BMAP_Header)) + section_table_size + payload_size
+
+	// We always write the CRC32 trailer so the file is integrity-checkable. It
+	// covers bytes [header_size .. body_end).
+	check_size  := i64(4)
+	header_size := i64(size_of(BMAP_Header))
+	total_size  := header_size + section_table_size + payload_size + check_size
 
 	out, alloc_err := make([]byte, int(total_size), allocator)
 	if alloc_err != nil {
-		result.error   = .Allocation_Failed
-		result.message = "make([]byte) failed"
-		return nil, result
+		return nil, bmap_err(.Allocation_Failed, "make([]byte) failed")
 	}
 
 	hdr := cast(^BMAP_Header)raw_data(out)
 	hdr.magic         = BMAP_MAGIC
 	hdr.version       = BMAP_VERSION
-	hdr.flags         = BMAP_FLAG_LITTLE_ENDIAN
+	hdr.flags         = BMAP_FLAG_LITTLE_ENDIAN | BMAP_FLAG_HAS_CHECKSUM
 	hdr.section_count = u16(len(payloads))
 	hdr.reserved      = 0
 
-	offset := i64(size_of(BMAP_Header))
+	offset := header_size
 	for p, i in payloads {
 		sh := cast(^BMAP_Section_Header)raw_data(out[offset:])
 		sh.id     = section_ids[i]
@@ -312,60 +298,112 @@ bmap_save_to_bytes :: proc(doc: ^Map_DB_Document, allocator := context.allocator
 		offset += i64(len(p))
 	}
 
-	return out, result
+	body_end := int(offset)
+
+	body := out[header_size:body_end]
+	sum  := hash.crc32(body)
+	out[body_end + 0] = u8( sum        & 0xFF)
+	out[body_end + 1] = u8((sum >>  8) & 0xFF)
+	out[body_end + 2] = u8((sum >> 16) & 0xFF)
+	out[body_end + 3] = u8((sum >> 24) & 0xFF)
+
+	return out, {}
 }
 
-// ============================================================================
-// Deserialize
-// ============================================================================
+@(private)
+bmap_section :: struct {
+	id:      u32,
+	payload: []byte,
+}
 
 bmap_load_from_file :: proc(doc: ^Map_DB_Document, path: string) -> BMAP_Result {
-	result: BMAP_Result
 	if doc == nil || len(path) == 0 {
-		result.error   = .IO_Error
-		result.message = "nil doc or empty path"
-		return result
+		return bmap_err(.IO_Error, "nil doc or empty path")
 	}
 	data, err := os.read_entire_file(path, doc.allocator)
 	if err != nil {
-		result.error   = .IO_Error
-		result.message = fmt.tprintf("read_entire_file %q: %v", path, err)
-		return result
+		return bmap_err(.IO_Error, fmt.tprintf("read_entire_file %q: %v", path, err))
 	}
 	defer delete(data, doc.allocator)
 	return bmap_load_from_bytes(doc, data)
 }
 
 bmap_load_from_bytes :: proc(doc: ^Map_DB_Document, data: []byte) -> BMAP_Result {
-	result: BMAP_Result
 	if doc == nil {
-		result.error   = .IO_Error
-		result.message = "nil doc"
-		return result
+		return bmap_err(.IO_Error, "nil doc")
 	}
+	// Decode into the document arena for the duration of the call, but
+	// restore the caller's allocator on every exit path.
+	old_allocator := context.allocator
 	context.allocator = doc.allocator
+	defer context.allocator = old_allocator
 
 	if int(len(data)) < size_of(BMAP_Header) {
-		result.error   = .Truncated
-		result.message = "data shorter than header"
-		return result
+		return bmap_err(.Truncated, "data shorter than header")
 	}
 	hdr := cast(^BMAP_Header)raw_data(data)
 	if hdr.magic != BMAP_MAGIC {
-		result.error   = .Bad_Magic
-		result.message = fmt.tprintf("bad magic %v (expected %v)", hdr.magic, BMAP_MAGIC)
-		return result
+		return bmap_err(.Bad_Magic, fmt.tprintf("bad magic %v (expected %v)", hdr.magic, BMAP_MAGIC))
 	}
-	if hdr.version >> 24 != BMAP_VERSION_MAJOR {
-		result.error   = .Unsupported_Version
-		result.message = fmt.tprintf("major version mismatch: file %d.x, this build reads %d.x",
-			hdr.version >> 24, BMAP_VERSION_MAJOR)
-		return result
+
+	file_major := hdr.version >> 24
+	file_minor := (hdr.version >> 16) & 0xFF
+	file_patch := hdr.version & 0xFFFF
+	if file_major != BMAP_VERSION_MAJOR {
+		return bmap_err(.Unsupported_Version, fmt.tprintf(
+			"major version mismatch: file %d.x, this build reads %d.x",
+			file_major, BMAP_VERSION_MAJOR,
+		))
 	}
+	if file_minor != BMAP_VERSION_MINOR || file_patch != BMAP_VERSION_PATCH {
+		log.warnf("[bmap] file minor/patch %d.%d != build %d.%d; loading anyway",
+			file_minor, file_patch, BMAP_VERSION_MINOR, BMAP_VERSION_PATCH)
+	}
+
 	if int(hdr.section_count) > 64 {
-		result.error   = .Bad_Section
-		result.message = "section count too large"
-		return result
+		return bmap_err(.Bad_Section, "section count too large")
+	}
+
+	// Body end from the declared spans. Payload bounds are checked after the
+	// checksum so a corrupt trailer is reported before a truncated payload.
+	body_end := int(size_of(BMAP_Header))
+	for _ in 0 ..< int(hdr.section_count) {
+		if body_end + size_of(BMAP_Section_Header) > len(data) {
+			return bmap_err(.Truncated, "section table overruns file (pre-checksum)")
+		}
+		sh := cast(^BMAP_Section_Header)raw_data(data[body_end:])
+		body_end += size_of(BMAP_Section_Header) + int(sh.length)
+	}
+
+	if (hdr.flags & BMAP_FLAG_HAS_CHECKSUM) != 0 {
+		if body_end + 4 > len(data) {
+			return bmap_err(.Truncated, "checksum trailer missing")
+		}
+		want := hash.crc32(data[size_of(BMAP_Header):body_end])
+		got  := u32(data[body_end + 0])        |
+		       (u32(data[body_end + 1]) <<  8) |
+		       (u32(data[body_end + 2]) << 16) |
+		       (u32(data[body_end + 3]) << 24)
+		if want != got {
+			return bmap_err(.Bad_Checksum, fmt.tprintf("crc32 mismatch: got 0x%08x, want 0x%08x", got, want))
+		}
+	}
+
+	// Collect validated payload spans once; both decode passes reuse them.
+	sections := make([dynamic]bmap_section, 0, int(hdr.section_count), doc.allocator)
+	defer delete(sections)
+	offset := int(size_of(BMAP_Header))
+	for _ in 0 ..< int(hdr.section_count) {
+		if offset + size_of(BMAP_Section_Header) > len(data) {
+			return bmap_err(.Truncated, "section table overruns file")
+		}
+		sh := cast(^BMAP_Section_Header)raw_data(data[offset:])
+		offset += size_of(BMAP_Section_Header)
+		if offset + int(sh.length) > len(data) {
+			return bmap_err(.Truncated, "section overruns file")
+		}
+		append(&sections, bmap_section{id = sh.id, payload = data[offset:offset + int(sh.length)]})
+		offset += int(sh.length)
 	}
 
 	map_db_reset(doc)
@@ -377,91 +415,70 @@ bmap_load_from_bytes :: proc(doc: ^Map_DB_Document, data: []byte) -> BMAP_Result
 	strtab_index := make(map[string]u32, doc.allocator)
 	defer delete(strtab_index)
 
-	// First pass: STRINGS only (so other sections can resolve names).
-	{
-		offset := int(size_of(BMAP_Header))
-		for _ in 0 ..< int(hdr.section_count) {
-			if offset + size_of(BMAP_Section_Header) > len(data) {
-				result.error = .Truncated; result.message = "section table overruns file"; return result
-			}
-			sh := cast(^BMAP_Section_Header)raw_data(data[offset:])
-			offset += size_of(BMAP_Section_Header)
-			if offset + int(sh.length) > len(data) {
-				result.error = .Truncated; result.message = "section overruns file"; return result
-			}
-			payload := data[offset:offset + int(sh.length)]
-			offset += int(sh.length)
-
-			if sh.id == BMAP_SECTION_STRINGS {
-				if !bmap_decode_strings(payload, &strtab, doc.allocator) {
-					result.error = .Bad_String_Table
-					result.message = "string table decode failed"
-					return result
-				}
-			}
+	// STRINGS first: every other section resolves names through it.
+	for s in sections {
+		if s.id != BMAP_SECTION_STRINGS do continue
+		if !bmap_decode_strings(s.payload, &strtab, doc.allocator) {
+			return bmap_err(.Bad_String_Table, "string table decode failed")
 		}
 	}
 
-	// Second pass: everything else.
-	{
-		offset := int(size_of(BMAP_Header))
-		for _ in 0 ..< int(hdr.section_count) {
-			sh := cast(^BMAP_Section_Header)raw_data(data[offset:])
-			offset += size_of(BMAP_Section_Header)
-			payload := data[offset:offset + int(sh.length)]
-			offset += int(sh.length)
-
-			switch sh.id {
-			case BMAP_SECTION_METADATA:
-				if !bmap_decode_metadata(payload, doc, &strtab, &strtab_index) {
-					result.error = .Bad_Section
-					result.message = "metadata decode failed"
-					return result
-				}
-			case BMAP_SECTION_ASSETS:
-				if !bmap_decode_assets(payload, doc, &strtab, &strtab_index) {
-					result.error = .Bad_Section
-					result.message = "assets decode failed"
-					return result
-				}
-			case BMAP_SECTION_CHUNKS:
-				if !bmap_decode_chunks(payload, doc, &strtab, &strtab_index) {
-					result.error = .Bad_Section
-					result.message = "chunks decode failed"
-					return result
-				}
-			case BMAP_SECTION_ENTITIES:
-				if !bmap_decode_entities(payload, doc, &strtab, &strtab_index) {
-					result.error = .Bad_Section
-					result.message = "entities decode failed"
-					return result
-				}
-			case BMAP_SECTION_HIERARCHY:
-				if !bmap_decode_hierarchy(payload, doc) {
-					result.error = .Bad_Section
-					result.message = "hierarchy decode failed"
-					return result
-				}
-			case BMAP_SECTION_STRINGS:
-				// already processed
-			case:
-				// unknown sections: skip (forward-compat)
+	saw_metadata  := false
+	saw_entities  := false
+	saw_hierarchy := false
+	for s in sections {
+		switch s.id {
+		case BMAP_SECTION_METADATA:
+			if !bmap_decode_metadata(s.payload, doc, &strtab) {
+				return bmap_err(.Bad_Section, "metadata decode failed")
 			}
+			saw_metadata = true
+		case BMAP_SECTION_ASSETS:
+			if !bmap_decode_assets(s.payload, doc, &strtab) {
+				return bmap_err(.Bad_Section, "assets decode failed")
+			}
+		case BMAP_SECTION_CHUNKS:
+			if !bmap_decode_chunks(s.payload, doc, &strtab) {
+				return bmap_err(.Bad_Section, "chunks decode failed")
+			}
+		case BMAP_SECTION_ENTITIES:
+			if !bmap_decode_entities(s.payload, doc, &strtab) {
+				return bmap_err(.Bad_Section, "entities decode failed")
+			}
+			saw_entities = true
+		case BMAP_SECTION_HIERARCHY:
+			if !bmap_decode_hierarchy(s.payload, doc) {
+				return bmap_err(.Bad_Section, "hierarchy decode failed")
+			}
+			saw_hierarchy = true
+		case BMAP_SECTION_ENTITY_WORLD:
+			if !bmap_decode_entity_world(s.payload, doc) {
+				return bmap_err(.Bad_Section, "entity world decode failed")
+			}
+		case BMAP_SECTION_STRINGS:
+		case:
+			// Unknown sections are skipped for forward compatibility.
 		}
 	}
 
-	// Rebuild entity_by_index.
+	if !saw_metadata {
+		return bmap_err(.Missing_Required_Section, "METADATA section is required")
+	}
+	if saw_entities && !saw_hierarchy {
+		return bmap_err(.Missing_Required_Section, "HIERARCHY section missing (required when ENTITIES present)")
+	}
+
 	clear(&doc.entity_by_index)
 	for e, i in doc.entities {
 		doc.entity_by_index[e.entity_index] = i
 	}
 
-	return result
-}
+	// On-disk Asset_IDs are file-local; re-intern them into the Core database so
+	// runtime refs are session-stable.
+	map_db_remap_asset_ids(doc)
 
-// ============================================================================
-// String table
-// ============================================================================
+	return {}
+}
 
 @(private)
 bmap_string_table_build :: proc(
@@ -521,22 +538,17 @@ str_lookup :: proc(strtab: ^[dynamic]string, ix: u32) -> string {
 	return strtab^[ix]
 }
 
-// ============================================================================
-// Encoders
-// ============================================================================
-
 @(private)
 bmap_encode_metadata :: proc(
 	doc: ^Map_DB_Document,
-	_: ^[dynamic]string,
 	index: ^map[string]u32,
 	buf: ^[dynamic]u8,
 ) {
-	w_u32(buf, str_index_for(doc.metadata.name,                index))
-	w_u32(buf, str_index_for(doc.metadata.source_format,      index))
-	w_u32(buf, str_index_for(doc.metadata.source_path,        index))
-	w_u32(buf, str_index_for(doc.metadata.generator,          index))
-	w_u32(buf, str_index_for(doc.metadata.generator_version,  index))
+	w_u32(buf, str_index_for(doc.metadata.name,               index))
+	w_u32(buf, str_index_for(doc.metadata.source_format,     index))
+	w_u32(buf, str_index_for(doc.metadata.source_path,       index))
+	w_u32(buf, str_index_for(doc.metadata.generator,         index))
+	w_u32(buf, str_index_for(doc.metadata.generator_version, index))
 	w_i64(buf, doc.metadata.created_at_unix)
 	w_u8 (buf, bitset_u8(doc.metadata.flags))
 	w_f32(buf, doc.metadata.chunk_size)
@@ -569,8 +581,7 @@ bmap_encode_chunks :: proc(doc: ^Map_DB_Document, index: ^map[string]u32, buf: ^
 	for c in doc.chunks {
 		w_u64(buf, u64(c.id))
 		w_u32(buf, str_index_for(c.name, index))
-		w_f32(buf, c.bounds.min.x); w_f32(buf, c.bounds.min.y); w_f32(buf, c.bounds.min.z)
-		w_f32(buf, c.bounds.max.x); w_f32(buf, c.bounds.max.y); w_f32(buf, c.bounds.max.z)
+		w_aabb(buf, c.bounds)
 		w_u8 (buf, bitset_u8(c.flags))
 		w_u32(buf, u32(len(c.entities)))
 		for ei in c.entities {
@@ -586,14 +597,12 @@ bmap_encode_entities :: proc(doc: ^Map_DB_Document, index: ^map[string]u32, buf:
 		w_u32(buf, e.entity_index)
 		w_u8 (buf, u8(e.kind))
 		w_u32(buf, str_index_for(e.name, index))
-		// Transform
 		w_u8 (buf, e.has_transform ? 1 : 0)
 		if e.has_transform {
-			w_f32(buf, e.transform.position.x); w_f32(buf, e.transform.position.y); w_f32(buf, e.transform.position.z)
-			w_f32(buf, e.transform.rotation.x); w_f32(buf, e.transform.rotation.y); w_f32(buf, e.transform.rotation.z); w_f32(buf, e.transform.rotation.w)
-			w_f32(buf, e.transform.scale.x);    w_f32(buf, e.transform.scale.y);    w_f32(buf, e.transform.scale.z)
+			w_vec3(buf, e.transform.position)
+			w_quat_xyzw(buf, e.transform.rotation)
+			w_vec3(buf, e.transform.scale)
 		}
-		// Render_Model
 		w_u8 (buf, e.has_render_model ? 1 : 0)
 		if e.has_render_model {
 			w_u32(buf, str_index_for(e.render_model.model_source, index))
@@ -603,27 +612,20 @@ bmap_encode_entities :: proc(doc: ^Map_DB_Document, index: ^map[string]u32, buf:
 				w_u32(buf, str_index_for(m, index))
 			}
 		}
-		// Chunk
 		w_u8 (buf, e.has_chunk ? 1 : 0)
 		if e.has_chunk do w_u64(buf, u64(e.chunk))
-		// Bounds
 		w_u8 (buf, e.has_bounds ? 1 : 0)
 		if e.has_bounds {
-			w_f32(buf, e.bounds.local.min.x); w_f32(buf, e.bounds.local.min.y); w_f32(buf, e.bounds.local.min.z)
-			w_f32(buf, e.bounds.local.max.x); w_f32(buf, e.bounds.local.max.y); w_f32(buf, e.bounds.local.max.z)
-			w_f32(buf, e.bounds.world.min.x); w_f32(buf, e.bounds.world.min.y); w_f32(buf, e.bounds.world.min.z)
-			w_f32(buf, e.bounds.world.max.x); w_f32(buf, e.bounds.world.max.y); w_f32(buf, e.bounds.world.max.z)
+			w_aabb(buf, e.bounds.local)
+			w_aabb(buf, e.bounds.world)
 		}
-		// Spatial state
 		w_u8 (buf, e.has_spatial_state ? 1 : 0)
 		if e.has_spatial_state do w_u8(buf, bitset_u8(e.spatial_state.flags))
-		// Asset refs
 		w_u32(buf, u32(len(e.asset_refs)))
 		for ar in e.asset_refs {
 			w_u32(buf, u32(ar.slot))
 			w_u32(buf, u32(ar.asset_id))
 		}
-		// Tags
 		w_u32(buf, u32(len(e.tags)))
 		for t in e.tags {
 			w_u32(buf, str_index_for(t, index))
@@ -645,10 +647,10 @@ bmap_encode_hierarchy :: proc(doc: ^Map_DB_Document, buf: ^[dynamic]u8) {
 	for &n in next_sibling do n = -1
 
 	for e, i in doc.entities {
-		parent[i] = e.parent < 0 ? -1 : i32(map_db_find_entity(doc, u32(e.parent)))
+		parent[i] = (e.parent >= 0 && e.parent < len(doc.entities)) ? i32(e.parent) : -1
 	}
 
-	for e, i in doc.entities {
+	for _, i in doc.entities {
 		if parent[i] < 0 do continue
 		next_sibling[i] = first_child[parent[i]]
 		first_child[parent[i]] = i32(i)
@@ -662,9 +664,14 @@ bmap_encode_hierarchy :: proc(doc: ^Map_DB_Document, buf: ^[dynamic]u8) {
 	}
 }
 
-// ============================================================================
-// Decoders
-// ============================================================================
+@(private)
+bmap_encode_entity_world :: proc(doc: ^Map_DB_Document, buf: ^[dynamic]u8) {
+	w_u32(buf, u32(len(doc.entities)))
+	for e in doc.entities {
+		m := e.has_world ? e.world : mth.MAT4_IDENTITY
+		for v in m do w_f32(buf, v)
+	}
+}
 
 @(private)
 bmap_decode_strings :: proc(payload: []byte, strtab: ^[dynamic]string, allocator: runtime.Allocator) -> bool {
@@ -679,9 +686,7 @@ bmap_decode_strings :: proc(payload: []byte, strtab: ^[dynamic]string, allocator
 	return true
 }
 
-// Free every cloned string in the strtab. Use this in callers that
-// populated the strtab via bmap_decode_strings; the strtab itself is
-// owned by the caller and freed via `delete(strtab^)`.
+// Free every cloned string; the strtab itself is freed by the caller.
 @(private)
 bmap_strtab_free :: proc(strtab: ^[dynamic]string) {
 	if strtab == nil do return
@@ -695,7 +700,6 @@ bmap_decode_metadata :: proc(
 	payload: []byte,
 	doc: ^Map_DB_Document,
 	strtab: ^[dynamic]string,
-	_: ^map[string]u32,
 ) -> bool {
 	r := &Reader{data = payload}
 	name_ix: u32
@@ -730,7 +734,6 @@ bmap_decode_assets :: proc(
 	payload: []byte,
 	doc: ^Map_DB_Document,
 	strtab: ^[dynamic]string,
-	_: ^map[string]u32,
 ) -> bool {
 	r := &Reader{data = payload}
 	count: u32
@@ -759,7 +762,6 @@ bmap_decode_chunks :: proc(
 	payload: []byte,
 	doc: ^Map_DB_Document,
 	strtab: ^[dynamic]string,
-	_: ^map[string]u32,
 ) -> bool {
 	r := &Reader{data = payload}
 	count: u32
@@ -767,29 +769,16 @@ bmap_decode_chunks :: proc(
 	for _ in 0 ..< int(count) {
 		id_raw: u64
 		name_ix: u32
-		min_x, min_y, min_z: f32
-		max_x, max_y, max_z: f32
 		flags_u8: u8
 		ec: u32
-		if !r_u64(r, &id_raw)        do return false
-		if !r_u32(r, &name_ix)       do return false
-		if !r_f32(r, &min_x)         do return false
-		if !r_f32(r, &min_y)         do return false
-		if !r_f32(r, &min_z)         do return false
-		if !r_f32(r, &max_x)         do return false
-		if !r_f32(r, &max_y)         do return false
-		if !r_f32(r, &max_z)         do return false
-		if !r_u8 (r, &flags_u8)      do return false
-		if !r_u32(r, &ec)            do return false
+		if !r_u64(r, &id_raw) || !r_u32(r, &name_ix) do return false
 		c := Map_Chunk {
-			id     = ECS.Chunk_ID(id_raw),
-			name   = str_lookup(strtab, name_ix),
-			bounds = mth.AABB{
-				min = {min_x, min_y, min_z},
-				max = {max_x, max_y, max_z},
-			},
-			flags = u8_to_bitset(flags_u8, ECS.Chunk_Flags),
+			id   = ECS.Chunk_ID(id_raw),
+			name = str_lookup(strtab, name_ix),
 		}
+		if !r_aabb(r, &c.bounds) do return false
+		if !r_u8(r, &flags_u8) || !r_u32(r, &ec) do return false
+		c.flags = u8_to_bitset(flags_u8, ECS.Chunk_Flags)
 		for _ in 0 ..< int(ec) {
 			ei: u32
 			if !r_u32(r, &ei) do return false
@@ -805,7 +794,6 @@ bmap_decode_entities :: proc(
 	payload: []byte,
 	doc: ^Map_DB_Document,
 	strtab: ^[dynamic]string,
-	_: ^map[string]u32,
 ) -> bool {
 	r := &Reader{data = payload}
 	count: u32
@@ -815,30 +803,21 @@ bmap_decode_entities :: proc(
 		e_ix: u32
 		kind: u8
 		name_ix: u32
-		if !r_u32(r, &e_ix)    do return false
-		if !r_u8 (r, &kind)    do return false
-		if !r_u32(r, &name_ix) do return false
+		if !r_u32(r, &e_ix) || !r_u8(r, &kind) || !r_u32(r, &name_ix) do return false
 		e.entity_index = e_ix
 		e.kind         = transmute(Map_Entity_Kind)kind
 		e.name         = str_lookup(strtab, name_ix)
 
-		// Transform
 		has_t: u8
 		if !r_u8(r, &has_t) do return false
 		if has_t != 0 {
 			e.has_transform = true
-			if !r_f32(r, &e.transform.position.x) do return false
-			if !r_f32(r, &e.transform.position.y) do return false
-			if !r_f32(r, &e.transform.position.z) do return false
-			if !r_f32(r, &e.transform.rotation.x) do return false
-			if !r_f32(r, &e.transform.rotation.y) do return false
-			if !r_f32(r, &e.transform.rotation.z) do return false
-			if !r_f32(r, &e.transform.rotation.w) do return false
-			if !r_f32(r, &e.transform.scale.x)    do return false
-			if !r_f32(r, &e.transform.scale.y)    do return false
-			if !r_f32(r, &e.transform.scale.z)    do return false
+			if !r_vec3(r, &e.transform.position) ||
+			   !r_quat_xyzw(r, &e.transform.rotation) ||
+			   !r_vec3(r, &e.transform.scale) {
+				return false
+			}
 		}
-		// Render_Model
 		has_rm: u8
 		if !r_u8(r, &has_rm) do return false
 		if has_rm != 0 {
@@ -846,9 +825,7 @@ bmap_decode_entities :: proc(
 			ms_ix: u32
 			flags_u8: u8
 			matc: u32
-			if !r_u32(r, &ms_ix)     do return false
-			if !r_u8 (r, &flags_u8)  do return false
-			if !r_u32(r, &matc)      do return false
+			if !r_u32(r, &ms_ix) || !r_u8(r, &flags_u8) || !r_u32(r, &matc) do return false
 			e.render_model.model_source = str_lookup(strtab, ms_ix)
 			e.render_model.flags        = u8_to_bitset(flags_u8, ECS.Render_Instance_Flags)
 			for _ in 0 ..< int(matc) {
@@ -857,7 +834,6 @@ bmap_decode_entities :: proc(
 				append(&e.render_model.materials, str_lookup(strtab, m_ix))
 			}
 		}
-		// Chunk
 		has_c: u8
 		if !r_u8(r, &has_c) do return false
 		if has_c != 0 {
@@ -866,25 +842,12 @@ bmap_decode_entities :: proc(
 			if !r_u64(r, &c_raw) do return false
 			e.chunk = ECS.Chunk_ID(c_raw)
 		}
-		// Bounds
 		has_b: u8
 		if !r_u8(r, &has_b) do return false
 		if has_b != 0 {
 			e.has_bounds = true
-			if !r_f32(r, &e.bounds.local.min.x)  do return false
-			if !r_f32(r, &e.bounds.local.min.y)  do return false
-			if !r_f32(r, &e.bounds.local.min.z)  do return false
-			if !r_f32(r, &e.bounds.local.max.x)  do return false
-			if !r_f32(r, &e.bounds.local.max.y)  do return false
-			if !r_f32(r, &e.bounds.local.max.z)  do return false
-			if !r_f32(r, &e.bounds.world.min.x)  do return false
-			if !r_f32(r, &e.bounds.world.min.y)  do return false
-			if !r_f32(r, &e.bounds.world.min.z)  do return false
-			if !r_f32(r, &e.bounds.world.max.x)  do return false
-			if !r_f32(r, &e.bounds.world.max.y)  do return false
-			if !r_f32(r, &e.bounds.world.max.z)  do return false
+			if !r_aabb(r, &e.bounds.local) || !r_aabb(r, &e.bounds.world) do return false
 		}
-		// Spatial state
 		has_s: u8
 		if !r_u8(r, &has_s) do return false
 		if has_s != 0 {
@@ -893,20 +856,17 @@ bmap_decode_entities :: proc(
 			if !r_u8(r, &flags_u8) do return false
 			e.spatial_state.flags = u8_to_bitset(flags_u8, ECS.Spatial_Flags)
 		}
-		// Asset refs
 		arc: u32
 		if !r_u32(r, &arc) do return false
 		for _ in 0 ..< int(arc) {
 			slot: u32
 			aid:  u32
-			if !r_u32(r, &slot) do return false
-			if !r_u32(r, &aid)  do return false
+			if !r_u32(r, &slot) || !r_u32(r, &aid) do return false
 			append(&e.asset_refs, Map_Asset_Ref {
 				slot     = u16(slot),
 				asset_id = ECS.Asset_ID(aid),
 			})
 		}
-		// Tags
 		tagc: u32
 		if !r_u32(r, &tagc) do return false
 		for _ in 0 ..< int(tagc) {
@@ -954,7 +914,25 @@ bmap_decode_hierarchy :: proc(payload: []byte, doc: ^Map_DB_Document) -> bool {
 	return true
 }
 
-// Restore a bit_set from a single byte by writing into a fresh local.
+@(private)
+bmap_decode_entity_world :: proc(payload: []byte, doc: ^Map_DB_Document) -> bool {
+	r := &Reader{data = payload}
+	count: u32
+	if !r_u32(r, &count) do return false
+	if int(count) != len(doc.entities) do return false
+
+	for i in 0 ..< int(count) {
+		m: mth.Mat4
+		for &v in m {
+			if !r_f32(r, &v) do return false
+		}
+		doc.entities[i].world = m
+		doc.entities[i].has_world = true
+	}
+	return true
+}
+
+// Restore a bit_set from its low byte.
 @(private)
 u8_to_bitset :: proc(b: u8, $T: typeid) -> T {
 	out: T

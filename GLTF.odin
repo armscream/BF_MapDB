@@ -1,9 +1,7 @@
 // Engine/src/Modules/BF_MapDB/GLTF.odin
 //
-// Thin re-export of the shared `gltf` dependency package. All GLTF /
-// GLB parsing now lives at Engine/src/dependencies/gltf so the asset
-// converter tool (Engine/src/Tools/asset_converter) can share the
-// same representation. See Plans/prompt_plan.md item 9.
+// Re-export of the shared `gltf` dependency so the asset converter and this
+// module share one GLTF/GLB representation.
 
 package BF_MapDB
 
