@@ -41,6 +41,9 @@ map_db_intern_asset :: proc(
 	for &asset in doc.assets {
 		if asset.source == source && asset.type == type do asset.id = session
 	}
+	if doc.asset_by_key != nil {
+		doc.asset_by_key[Map_Asset_Key{source = source, type = type}] = session
+	}
 	#partial switch type {
 	case .Model, .Material, .Texture:
 		Core.asset_request(db, session)
@@ -83,5 +86,7 @@ map_db_remap_asset_ids :: proc(doc: ^Map_DB_Document) -> int {
 	} else {
 		log.infof("[mapdb] asset ids already match the Core database (%d assets)", len(doc.assets))
 	}
+	// The asset index holds the pre-remap ids.
+	map_db_rebuild_asset_index(doc)
 	return remapped
 }

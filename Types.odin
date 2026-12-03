@@ -15,11 +15,20 @@ import Core "../../Core"
 import ECS "../BF_ECS"
 
 // Asset identity is the same Core.Asset_ID BF_ECS uses at runtime.
+// `source` / `name` are borrowed: callers must pass document-arena-owned
+// strings so the entry stays valid for the document's lifetime.
 Map_Asset_Entry :: struct {
 	id:     ECS.Asset_ID,
 	type:   Core.Asset_Type,
 	source: string, // path/URI relative to the .bmap or source GLTF
 	name:   string, // optional display name
+}
+
+// Index key for asset lookup. `source` borrows document-owned memory, so the
+// index lives and dies with the document.
+Map_Asset_Key :: struct {
+	source: string,
+	type:   Core.Asset_Type,
 }
 
 // Persistent entity record. `parent` is a document slot (-1 for roots);
@@ -103,6 +112,10 @@ Map_DB_Document :: struct {
 	chunks:    [dynamic]Map_Chunk,
 	// entity_index -> slot in `entities`.
 	entity_by_index: map[u32]int,
+	// source+type -> Asset_ID and Chunk_ID -> slot. Maintained by registration
+	// and chunk creation; rebuilt after a load or a chunk-list compaction.
+	asset_by_key:    map[Map_Asset_Key]ECS.Asset_ID,
+	chunk_by_id:     map[ECS.Chunk_ID]int,
 
 	// Editor mutation bookkeeping (not serialized). `free_entity_indices`
 	// recycles ids freed by remove_entity so repeated edits do not grow the
@@ -169,10 +182,15 @@ map_db_init :: proc(doc: ^Map_DB_Document, allocator := context.allocator) {
 	doc.chunks             = make([dynamic]Map_Chunk, 0, allocator)
 	doc.free_entity_indices = make([dynamic]u32, 0, allocator)
 	doc.entity_by_index    = make(map[u32]int, allocator)
+	doc.asset_by_key       = make(map[Map_Asset_Key]ECS.Asset_ID, allocator)
+	doc.chunk_by_id        = make(map[ECS.Chunk_ID]int, allocator)
 }
 
 @(private)
 map_db_release_nested_storage :: proc(doc: ^Map_DB_Document) {
+	// String *values* are arena-owned and reclaimed by arena_destroy; only the
+	// nested dynamic arrays are freed here (also arena no-ops in practice, but
+	// kept explicit for non-arena allocators).
 	for &e in doc.entities {
 		delete(e.render_model.materials)
 		delete(e.children)
@@ -191,6 +209,8 @@ map_db_destroy :: proc(doc: ^Map_DB_Document) {
 	delete(doc.assets)
 	delete(doc.chunks)
 	delete(doc.entity_by_index)
+	delete(doc.asset_by_key)
+	delete(doc.chunk_by_id)
 	delete(doc.free_entity_indices)
 	doc^ = {}
 }
@@ -202,13 +222,54 @@ map_db_reset :: proc(doc: ^Map_DB_Document) {
 	clear(&doc.assets)
 	clear(&doc.chunks)
 	clear(&doc.entity_by_index)
+	clear(&doc.asset_by_key)
+	clear(&doc.chunk_by_id)
 	clear(&doc.free_entity_indices)
 	doc.next_entity_index = 0
 	doc.metadata = {}
 }
 
+// Rebuilds every derived lookup after a bulk load/compaction. Maps are created
+// lazily so a zeroed document still works.
+map_db_rebuild_indices :: proc(doc: ^Map_DB_Document) {
+	if doc == nil do return
+	if doc.entity_by_index == nil do doc.entity_by_index = make(map[u32]int, doc.allocator)
+	if doc.asset_by_key == nil do doc.asset_by_key = make(map[Map_Asset_Key]ECS.Asset_ID, doc.allocator)
+	if doc.chunk_by_id == nil do doc.chunk_by_id = make(map[ECS.Chunk_ID]int, doc.allocator)
+
+	clear(&doc.entity_by_index)
+	for e, i in doc.entities do doc.entity_by_index[e.entity_index] = i
+
+	clear(&doc.asset_by_key)
+	for a in doc.assets {
+		if len(a.source) > 0 do doc.asset_by_key[Map_Asset_Key{source = a.source, type = a.type}] = a.id
+	}
+
+	clear(&doc.chunk_by_id)
+	for c, i in doc.chunks do doc.chunk_by_id[c.id] = i
+}
+
+map_db_rebuild_chunk_index :: proc(doc: ^Map_DB_Document) {
+	if doc == nil do return
+	if doc.chunk_by_id == nil do doc.chunk_by_id = make(map[ECS.Chunk_ID]int, doc.allocator)
+	clear(&doc.chunk_by_id)
+	for c, i in doc.chunks do doc.chunk_by_id[c.id] = i
+}
+
+map_db_rebuild_asset_index :: proc(doc: ^Map_DB_Document) {
+	if doc == nil do return
+	if doc.asset_by_key == nil do doc.asset_by_key = make(map[Map_Asset_Key]ECS.Asset_ID, doc.allocator)
+	clear(&doc.asset_by_key)
+	for a in doc.assets {
+		if len(a.source) > 0 do doc.asset_by_key[Map_Asset_Key{source = a.source, type = a.type}] = a.id
+	}
+}
+
 // The first registered asset gets Asset_ID(1), so Asset_ID(0) keeps meaning
 // "invalid / unset". Duplicate `source` + `type` returns the existing id.
+// `source` and `name` are borrowed, not cloned: pass doc-arena-owned strings
+// (importers and mutations clone before calling; BMAP decode interns the
+// string-table entries, which live in the same arena).
 map_db_register_asset :: proc(
 	doc: ^Map_DB_Document,
 	source: string,
@@ -216,6 +277,8 @@ map_db_register_asset :: proc(
 	name: string = "",
 ) -> ECS.Asset_ID {
 	if doc == nil || len(source) == 0 do return Core.ASSET_INVALID
+	key := Map_Asset_Key{source = source, type = type}
+	if existing, ok := doc.asset_by_key[key]; ok do return existing
 	if existing := map_db_find_asset(doc, source, type); existing != Core.ASSET_INVALID {
 		return existing
 	}
@@ -226,6 +289,8 @@ map_db_register_asset :: proc(
 		source = source,
 		name   = name,
 	})
+	if doc.asset_by_key == nil do doc.asset_by_key = make(map[Map_Asset_Key]ECS.Asset_ID, doc.allocator)
+	doc.asset_by_key[key] = id
 	return id
 }
 
@@ -235,9 +300,12 @@ map_db_find_asset :: proc(
 	type: Core.Asset_Type,
 ) -> ECS.Asset_ID {
 	if doc == nil || len(source) == 0 do return Core.ASSET_INVALID
-	for a, i in doc.assets {
+	if id, ok := doc.asset_by_key[Map_Asset_Key{source = source, type = type}]; ok {
+		return id
+	}
+	for a in doc.assets {
 		if a.source == source && a.type == type {
-			return ECS.Asset_ID(u32(i) + 1)
+			return a.id
 		}
 	}
 	return Core.ASSET_INVALID
@@ -252,6 +320,7 @@ map_db_find_entity :: proc(doc: ^Map_DB_Document, entity_index: u32) -> int {
 
 map_db_find_chunk :: proc(doc: ^Map_DB_Document, id: ECS.Chunk_ID) -> int {
 	if doc == nil do return -1
+	if idx, ok := doc.chunk_by_id[id]; ok do return idx
 	for c, i in doc.chunks {
 		if c.id == id do return i
 	}

@@ -211,7 +211,9 @@ bmap_save_to_bytes :: proc(doc: ^Map_DB_Document, allocator := context.allocator
 		return nil, bmap_err(.IO_Error, "nil doc")
 	}
 
+	old_allocator := context.allocator
 	context.allocator = allocator
+	defer context.allocator = old_allocator
 
 	// Build string table first; every other section references it.
 	strtab: [dynamic]string
@@ -228,6 +230,16 @@ bmap_save_to_bytes :: proc(doc: ^Map_DB_Document, allocator := context.allocator
 	entities_buf: [dynamic]u8
 	hier_buf:     [dynamic]u8
 	world_buf:    [dynamic]u8
+
+	// Reserve from element counts so the byte-at-a-time writers do not trigger
+	// repeated growth reallocations on large documents.
+	reserve(&meta_buf,     128)
+	reserve(&strings_buf,  max(len(strtab) * 8, 64))
+	reserve(&assets_buf,   max(len(doc.assets) * 20, 64))
+	reserve(&chunks_buf,   max(len(doc.chunks) * 40, 64))
+	reserve(&entities_buf, max(len(doc.entities) * 96, 256))
+	reserve(&hier_buf,     max(len(doc.entities) * 8, 64))
+	reserve(&world_buf,    max(len(doc.entities) * 80, 256))
 	defer {
 		delete(meta_buf)
 		delete(strings_buf)
@@ -407,11 +419,12 @@ bmap_load_from_bytes :: proc(doc: ^Map_DB_Document, data: []byte) -> BMAP_Result
 	}
 
 	map_db_reset(doc)
+	// String-table entries are decoded straight into the doc arena and then
+	// borrowed by the document (metadata / assets / chunks / entities), so the
+	// table itself is only the backing store. Freeing individual entries would
+	// invalidate document strings; the arena reclaims them on release.
 	strtab: [dynamic]string
-	defer {
-		bmap_strtab_free(&strtab)
-		delete(strtab)
-	}
+	defer delete(strtab)
 	strtab_index := make(map[string]u32, doc.allocator)
 	defer delete(strtab_index)
 
@@ -469,9 +482,7 @@ bmap_load_from_bytes :: proc(doc: ^Map_DB_Document, data: []byte) -> BMAP_Result
 	}
 
 	clear(&doc.entity_by_index)
-	for e, i in doc.entities {
-		doc.entity_by_index[e.entity_index] = i
-	}
+	map_db_rebuild_indices(doc)
 
 	// On-disk Asset_IDs are file-local; re-intern them into the Core database so
 	// runtime refs are session-stable.
@@ -687,13 +698,7 @@ bmap_decode_strings :: proc(payload: []byte, strtab: ^[dynamic]string, allocator
 }
 
 // Free every cloned string; the strtab itself is freed by the caller.
-@(private)
-bmap_strtab_free :: proc(strtab: ^[dynamic]string) {
-	if strtab == nil do return
-	for s in strtab^ {
-		if len(s) > 0 do delete_string(s)
-	}
-}
+
 
 @(private)
 bmap_decode_metadata :: proc(

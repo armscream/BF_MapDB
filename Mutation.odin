@@ -637,15 +637,21 @@ mutation_add_to_chunk :: proc(
 ) {
 	ci := map_db_find_chunk(doc, chunk_id)
 	if ci < 0 {
+		name_buf: [32]u8
+		name_str := fmt.bprintf(name_buf[:], "chunk_%016X", u64(chunk_id))
 		c := Map_Chunk {
 			id       = chunk_id,
-			name     = strings_clone_to(fmt.tprintf("chunk_%016X", u64(chunk_id)), doc.allocator),
+			name     = strings_clone_to(name_str, doc.allocator),
 			bounds   = ECS.chunk_calculate_bounds(chunk_id, doc.metadata.chunk_size),
 			flags    = {.Persistent, .Streamable},
 			entities = make([dynamic]u32, 0, 8, doc.allocator),
 		}
 		append(&doc.chunks, c)
 		ci = len(doc.chunks) - 1
+		if doc.chunk_by_id == nil {
+			doc.chunk_by_id = make(map[ECS.Chunk_ID]int, doc.allocator)
+		}
+		doc.chunk_by_id[chunk_id] = ci
 	}
 
 	for existing in doc.chunks[ci].entities {
@@ -683,6 +689,8 @@ mutation_remove_empty_chunks :: proc(
 		ordered_remove(&doc.chunks, i)
 		mutation_mark_dirty(dirty, id)
 	}
+	// ordered_remove shifts every later slot; rebuild the id index.
+	map_db_rebuild_chunk_index(doc)
 }
 
 @(private)

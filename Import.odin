@@ -10,6 +10,7 @@ import "core:fmt"
 import "core:math"
 import "core:strings"
 import "base:runtime"
+import gltf "../../dependencies/gltf"
 import mth "../../Core/BF_Math"
 
 import ECS "../BF_ECS"
@@ -62,15 +63,19 @@ map_db_import_gltf :: proc(
 		return result
 	}
 
+	old_allocator := context.allocator
 	context.allocator = doc.allocator
+	defer context.allocator = old_allocator
 
 	map_db_reset(doc)
+	// Metadata strings are document-owned too: the doc must outlive the GLTF
+	// document and the caller's settings storage.
 	doc.metadata.flags          = settings.map_flags
 	doc.metadata.chunk_size     = settings.chunk_size
-	doc.metadata.generator      = settings.generator
-	doc.metadata.generator_version = settings.generator_version
+	doc.metadata.generator      = strings_clone_to(settings.generator, doc.allocator)
+	doc.metadata.generator_version = strings_clone_to(settings.generator_version, doc.allocator)
 	doc.metadata.source_format  = gltf.source_format == .GLB ? "GLB" : "GLTF"
-	doc.metadata.source_path    = gltf.source_path
+	doc.metadata.source_path    = strings_clone_to(gltf.source_path, doc.allocator)
 
 	// Choose the scene to import: default scene if present, else the first.
 	if len(gltf.scenes) == 0 {
@@ -112,13 +117,13 @@ import_walk_node :: proc(
 
 	n := &gltf.nodes[node_index]
 
-	// Names borrow from the GLTF document, so the caller must keep `gltf`
-	// alive for as long as the Map_DB is used.
 	my_index := len(doc.entities)
 
+	// Every document string is cloned into the doc arena so the Map_DB outlives
+	// the GLTF_Document it was imported from.
 	e := Map_Entity {
 		entity_index = u32(my_index),
-		name         = n.name,
+		name         = strings_clone_to(n.name, doc.allocator),
 		parent       = parent_entity_index,
 	}
 
@@ -142,7 +147,7 @@ import_walk_node :: proc(
 		mesh := &gltf.meshes[n.mesh]
 		e.kind             = .Mesh_Instance
 		e.has_render_model = true
-		e.render_model.model_source = import_mesh_source(gltf, mesh, n.mesh)
+		e.render_model.model_source = import_mesh_source(gltf, mesh, n.mesh, doc.allocator)
 		stats.meshes_referenced += 1
 		for _ in mesh.primitives {
 			append(&e.render_model.materials, import_material_source())
@@ -195,20 +200,30 @@ import_instance_flags :: proc(name: string) -> ECS.Render_Instance_Flags {
 	return {.Static, .Visible}
 }
 
+// Builds "models/<stem>.bmodel" directly in `allocator` (the doc arena), with
+// no temp-allocator intermediate, so the result is document-owned.
 @(private)
-import_mesh_source :: proc(gltf: ^GLTF_Document, mesh: ^GLTF_Mesh, index: int) -> string {
-	stem := ""
+import_mesh_source :: proc(
+	gltf: ^GLTF_Document,
+	mesh: ^GLTF_Mesh,
+	index: int,
+	allocator: runtime.Allocator,
+) -> string {
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, "models/")
 	if len(mesh.name) > 0 {
-		stem = sanitize_asset_name(mesh.name)
+		strings.write_string(&b, sanitize_asset_name(mesh.name, allocator))
 	} else {
-		stem = fmt.tprintf("%s_m%d", sanitize_asset_name(base_name(gltf.source_path)), index)
+		strings.write_string(&b, sanitize_asset_name(base_name(gltf.source_path), allocator))
+		fmt.sbprintf(&b, "_m%d", index)
 	}
-	return fmt.tprintf("models/%s.bmodel", stem)
+	strings.write_string(&b, ".bmodel")
+	return strings.to_string(b)
 }
 
 @(private)
-sanitize_asset_name :: proc(name: string) -> string {
-	b := strings.builder_make()
+sanitize_asset_name :: proc(name: string, allocator: runtime.Allocator) -> string {
+	b := strings.builder_make(allocator)
 	for c in name {
 		switch c {
 		case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '_', '-':
@@ -250,14 +265,22 @@ import_record_chunk_membership :: proc(
 	idx := map_db_find_chunk(doc, id)
 	if idx < 0 {
 		bounds := ECS.chunk_calculate_bounds(id, doc.metadata.chunk_size)
+		// Format into a stack buffer, then clone once into the doc arena: no temp
+		// allocation and the chunk name is document-owned.
+		name_buf: [32]u8
+		name_str := fmt.bprintf(name_buf[:], "chunk_%016X", u64(id))
 		c := Map_Chunk {
 			id      = id,
-			name    = fmt.tprintf("chunk_%016X", u64(id)),
+			name    = strings_clone_to(name_str, doc.allocator),
 			bounds  = bounds,
 			flags   = {.Persistent, .Streamable, .Baked},
 		}
 		append(&doc.chunks, c)
 		idx = len(doc.chunks) - 1
+		if doc.chunk_by_id == nil {
+			doc.chunk_by_id = make(map[ECS.Chunk_ID]int, doc.allocator)
+		}
+		doc.chunk_by_id[id] = idx
 		stats.chunks_touched += 1
 	}
 	append(&doc.chunks[idx].entities, entity_index)
@@ -290,7 +313,9 @@ quaternion_from_gltf :: proc(gltf_q: [4]f32) -> quaternion128 {
 // number of assets processed; map_db_register_asset is idempotent.
 map_db_register_assets :: proc(doc: ^Map_DB_Document) -> int {
 	if doc == nil do return 0
+	old_allocator := context.allocator
 	context.allocator = doc.allocator
+	defer context.allocator = old_allocator
 	n := 0
 	for &e in doc.entities {
 		if !e.has_render_model do continue
@@ -306,3 +331,44 @@ map_db_register_assets :: proc(doc: ^Map_DB_Document) -> int {
 	}
 	return n
 }
+GLB_Magic          :: gltf.GLB_Magic
+GLB_Version        :: gltf.GLB_Version
+GLB_Header_Size    :: gltf.GLB_Header_Size
+GLB_Header         :: gltf.GLB_Header
+GLTF_Source_Format :: gltf.GLTF_Source_Format
+GLTF_Document      :: gltf.GLTF_Document
+GLTF_Component_Type :: gltf.GLTF_Component_Type
+GLTF_Type          :: gltf.GLTF_Type
+GLTF_Primitive_Mode :: gltf.GLTF_Primitive_Mode
+GLTF_Accessor      :: gltf.GLTF_Accessor
+GLTF_Buffer_View   :: gltf.GLTF_Buffer_View
+GLTF_Buffer        :: gltf.GLTF_Buffer
+GLTF_Image         :: gltf.GLTF_Image
+GLTF_Sampler       :: gltf.GLTF_Sampler
+GLTF_Texture       :: gltf.GLTF_Texture
+GLTF_Material_PBR  :: gltf.GLTF_Material_PBR
+GLTF_Material      :: gltf.GLTF_Material
+GLTF_Primitive_Attribute :: gltf.GLTF_Primitive_Attribute
+GLTF_Primitive     :: gltf.GLTF_Primitive
+GLTF_Mesh          :: gltf.GLTF_Mesh
+GLTF_Node          :: gltf.GLTF_Node
+GLTF_Scene         :: gltf.GLTF_Scene
+GLTF_Asset_Info    :: gltf.GLTF_Asset_Info
+GLTF_Animation     :: gltf.GLTF_Animation
+GLTF_Animation_Sampler :: gltf.GLTF_Animation_Sampler
+GLTF_Animation_Channel  :: gltf.GLTF_Animation_Channel
+GLTF_Animation_Path     :: gltf.GLTF_Animation_Path
+GLTF_Animation_Interpolation :: gltf.GLTF_Animation_Interpolation
+
+GLTF_Parse_Error   :: gltf.GLTF_Parse_Error
+GLTF_Parse_Result  :: gltf.GLTF_Parse_Result
+
+gltf_document_init    :: proc { gltf.gltf_document_init }
+gltf_document_destroy :: proc { gltf.gltf_document_destroy }
+gltf_parse_bytes      :: proc { gltf.gltf_parse_bytes }
+gltf_parse_file       :: proc { gltf.gltf_parse_file }
+gltf_detect_format    :: proc { gltf.gltf_detect_format }
+gltf_accessor_bytes   :: proc { gltf.gltf_accessor_bytes }
+gltf_accessor_component_size :: proc { gltf.gltf_accessor_component_size }
+gltf_find_attribute    :: proc { gltf.gltf_find_attribute }
+gltf_document_log_summary :: proc { gltf.gltf_document_log_summary }

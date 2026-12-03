@@ -438,16 +438,15 @@ map_db_streamer_sync_chunk :: proc(
 	rec_ptr := &streamer.chunks[id]
 
 	// Collect stale entities first so the map is not mutated while iterated.
+	// A membership set makes this O(loaded + chunk_size) instead of the previous
+	// O(loaded * chunk_size) nested scan.
+	present := make(map[u32]struct{}, len(chunk_record.entities), streamer.allocator)
+	defer delete(present)
+	for dei in chunk_record.entities do present[dei] = {}
+
 	stale := make([dynamic]u32, 0, len(rec_ptr.entities), streamer.allocator)
 	for ei in rec_ptr.entities {
-		present := false
-		for dei in chunk_record.entities {
-			if dei == ei {
-				present = true
-				break
-			}
-		}
-		if !present do append(&stale, ei)
+		if _, ok := present[ei]; !ok do append(&stale, ei)
 	}
 	for ei in stale {
 		if e, has := rec_ptr.entities[ei]; has {
